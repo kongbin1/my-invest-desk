@@ -146,7 +146,7 @@ with ai_slot:
     brief = load_brief(sel)
     regen = False
     if brief:
-        c1, c2 = st.columns([3, 1])
+        c1, c2 = st.columns([1.5, 1], vertical_alignment="center")
         c1.caption(f"🕒 {brief.get('created_at', '')} AI 브리핑 (오늘 저장본)")
         regen = c2.button("🔄 다시 분석", width="stretch")
     if (not brief or regen) and not api_key:
