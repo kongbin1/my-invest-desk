@@ -1,0 +1,24 @@
+# ── 비밀 정보 (절대 커밋 금지) ──
+.streamlit/secrets.toml
+.env
+.env.*
+*.key
+
+# ── 개인 데이터 (보유 종목·현금·AI 분석 기록) ──
+my_holdings.csv
+my_settings.json
+ai_reports/
+news_briefs/
+
+# ── Python / 환경 ──
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# ── 기타 ──
+*.log
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

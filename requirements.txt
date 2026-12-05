@@ -1,0 +1,10 @@
+﻿streamlit>=1.50
+pandas
+numpy
+yfinance>=0.2.40
+finance-datareader
+plotly
+feedparser
+requests
+anthropic>=2.17
+tabulate
