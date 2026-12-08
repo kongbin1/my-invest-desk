@@ -16,8 +16,8 @@ if str(ROOT) not in sys.path:
 
 import ai_advisor  # noqa: E402
 from common import (  # noqa: E402
-    DOWN, FLAT, NEWS_KEYWORDS, STOCKS, UP, fetch_stock_news, h, inject_css, kst_time, localize_titles,
-    render_news_list, resolve_api_key, sidebar_nav,
+    DOWN, FLAT, NEWS_KEYWORDS, STOCKS, UP, fetch_stock_news, fmt_cost, h, inject_css, kst_time, localize_titles,
+    render_news_list, render_usage_sidebar, resolve_api_key, sidebar_nav,
 )
 
 st.set_page_config(page_title="뉴스 센터 · My Invest Desk", page_icon="📰", layout="wide")
@@ -32,7 +32,7 @@ with st.sidebar:
     if st.button("🔄 뉴스 새로고침", width="stretch"):
         st.cache_data.clear()
         st.rerun()
-    st.caption("뉴스 10분 · 번역 7일 캐시 · AI 브리핑은 종목별로 하루 1회 저장")
+    st.caption("뉴스 10분 캐시 · 한 번 번역한 헤드라인은 계속 저장 · AI 브리핑은 버튼을 누를 때만 생성")
 
 # ──────────────────────────────────────────────────────────────
 # 종목 선택 (대시보드 '더보기'에서 넘어오면 해당 종목으로)
@@ -82,18 +82,20 @@ ai_slot = right.container()  # 뉴스 목록을 먼저 보여준 뒤 AI 브리�
 
 
 # ──────────────────────────────────────────────────────────────
-# AI 전문가 시각 & TOP 3 (종목별 하루 1회 파일 저장)
+# AI 전문가 시각 & TOP 3 (버튼을 누를 때만 생성, 종목·날짜별 파일 저장)
 # ──────────────────────────────────────────────────────────────
 def brief_path(ticker: str) -> Path:
     return BRIEF_DIR / f"{ticker.replace('.', '_')}_{datetime.now():%Y%m%d}.json"
 
 
-def load_brief(ticker: str) -> dict | None:
-    p = brief_path(ticker)
-    try:
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
-    except Exception:
-        return None
+def latest_brief(ticker: str) -> tuple[dict | None, str | None]:
+    """가장 최근에 저장된 브리핑과 그 날짜(YYYYMMDD). 오늘 것이 없으면 이전 저장본을 보여준다."""
+    for p in sorted(BRIEF_DIR.glob(f"{ticker.replace('.', '_')}_*.json"), reverse=True):
+        try:
+            return json.loads(p.read_text(encoding="utf-8")), p.stem.rsplit("_", 1)[-1]
+        except Exception:
+            continue
+    return None, None
 
 
 def save_brief(ticker: str, data: dict) -> None:
@@ -143,22 +145,50 @@ def render_brief(b: dict) -> None:
 
 with ai_slot:
     api_key = resolve_api_key()
-    brief = load_brief(sel)
-    regen = False
+    brief, brief_day = latest_brief(sel)
+    avg = ai_advisor.average_cost(ai_advisor.F_NEWS, ai_advisor.MODEL_SONNET)
+    cost_hint = f"Sonnet · 웹 검색 최대 {ai_advisor.NEWS_BRIEF_SEARCHES}회" + (
+        f" · 최근 평균 {fmt_cost(avg)}" if avg else "")
+
+    done = st.session_state.pop("news_brief_done", None)  # 직전 실행에서 생성 완료 → 알림
+    if done is not None:
+        st.toast(f"AI 브리핑 생성 완료 · 비용 {fmt_cost(done)}", icon="✅")
+
     if brief:
         c1, c2 = st.columns([1.5, 1], vertical_alignment="center")
-        c1.caption(f"🕒 {brief.get('created_at', '')} AI 브리핑 (오늘 저장본)")
-        regen = c2.button("🔄 다시 분석", width="stretch")
-    if (not brief or regen) and not api_key:
-        st.info("AI 브리핑을 보려면 Anthropic API 키를 .streamlit/secrets.toml에 설정해 주세요.")
-    elif (not brief or regen) and news:
-        with st.spinner(f"AI가 {meta['name']} 애널리스트 의견을 찾고 주목 뉴스를 고르는 중... (30초~1분)"):
-            new = ai_advisor.make_news_brief(meta["name"], sel, news, api_key=api_key)
-        if new.get("error"):
-            st.error(new["error"])
+        when = "오늘" if brief_day == f"{datetime.now():%Y%m%d}" else "이전 저장본"
+        spent = f" · 비용 {fmt_cost(brief['cost_usd'])}" if brief.get("cost_usd") else ""
+        c1.caption(f"🕒 {brief.get('created_at', '')} AI 브리핑 ({when}){spent}")
+        clicked = c2.button("🔄 다시 분석", width="stretch", help=cost_hint)
+    else:
+        st.markdown(
+            "<div class='section-title'>🧠 애널리스트·전문가 시각 & 주목 뉴스 TOP 3</div>"
+            "<div class='brief-card'><div class='brief-reason'>버튼을 누르면 AI가 애널리스트 투자의견·목표주가를 "
+            "웹에서 찾아 정리하고, 왼쪽 뉴스 중 주가에 가장 중요한 3개를 골라 이유와 함께 보여줍니다.<br>"
+            f"<span class='muted'>{h(cost_hint)} · 누를 때만 비용이 발생합니다.</span></div></div>",
+            unsafe_allow_html=True,
+        )
+        clicked = st.button("🧠 AI 브리핑 생성", type="primary", width="stretch")
+
+    if clicked:
+        if not api_key:
+            st.warning("AI 브리핑을 만들려면 Anthropic API 키를 .streamlit/secrets.toml에 설정해 주세요.")
+        elif not news:
+            st.warning("분석할 뉴스가 없습니다. 키워드를 바꾸거나 잠시 후 다시 시도해 주세요.")
         else:
-            save_brief(sel, new)
-            brief = new
+            with st.spinner(f"AI가 {meta['name']} 애널리스트 의견을 찾고 주목 뉴스를 고르는 중... (30초~1분)"):
+                new = ai_advisor.make_news_brief(meta["name"], sel, news, api_key=api_key)
+            if new.get("error"):
+                st.error(new["error"])
+                if new.get("cost_usd"):
+                    st.caption(f"실패 전까지 사용된 비용: {fmt_cost(new['cost_usd'])}")
+            else:
+                save_brief(sel, new)
+                st.session_state["news_brief_done"] = new.get("cost_usd", 0.0)
+                st.rerun()
+
     if brief:
         render_brief(brief)
         st.caption("AI가 웹 검색과 뉴스 목록을 바탕으로 정리한 참고용 요약입니다. 투자 판단의 책임은 본인에게 있습니다.")
+
+render_usage_sidebar()

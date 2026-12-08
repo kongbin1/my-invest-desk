@@ -1,13 +1,17 @@
 """
-대시보드(app.py)와 뉴스 센터(pages/news.py)가 함께 쓰는 설정·스타일·뉴스 유틸.
+대시보드(views/dashboard.py)와 뉴스 센터(views/news.py)가 함께 쓰는 설정·스타일·뉴스·비용 유틸.
 """
 from __future__ import annotations
 
 import html
+import json
 import os
 import re
+import threading
+import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import feedparser
 import numpy as np
@@ -33,6 +37,13 @@ NEWS_KEYWORDS = ["HBM", "오픈AI", "엔비디아", "팔란티어", "GE베르노
 UP, DOWN, FLAT = "#F04452", "#3B82F6", "#8B93A7"  # 한국식: 상승 빨강 / 하락 파랑
 HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
 KST = timedelta(hours=9)
+
+CACHE_DIR = Path(__file__).resolve().parent / "cache"  # 번역 저장소·AI 사용량 기록 (git 제외)
+TRANSLATIONS_FILE = CACHE_DIR / "translations.json"
+TRANSLATION_LIMIT = 5000   # 저장할 최대 번역 수 (넘으면 오래된 것부터 정리)
+TRANSLATE_CHUNK = 30       # 한 번에 번역 요청할 헤드라인 수
+TRANSLATE_RETRY_SEC = 1800 # 번역 실패한 헤드라인은 30분 뒤에 다시 시도
+FX_FALLBACK = 1400.0
 
 # 앱 페이지 (app.py의 st.navigation에 등록)
 PAGES = {
@@ -104,8 +115,8 @@ def sidebar_nav() -> None:
 
 
 def h(s) -> str:
-    """HTML 이스케이프 + $ 수식 해석 방지."""
-    return html.escape(str(s)).replace("$", "&#36;")
+    """HTML 이스케이프 + $ 수식·~ 취소선 해석 방지."""
+    return html.escape(str(s)).replace("$", "&#36;").replace("~", "&#126;")
 
 
 def _num(x) -> float | None:
@@ -193,25 +204,73 @@ def kst_time(published: datetime | None) -> str:
 
 
 # ──────────────────────────────────────────────────────────────
-# 번역 & 렌더링
+# 번역 (헤드라인 단위로 파일에 영구 저장 → 새 기사만 번역)
 # ──────────────────────────────────────────────────────────────
-@st.cache_data(ttl=60 * 60 * 24 * 7, show_spinner=False, max_entries=500)
-def translate_titles(titles: tuple[str, ...]) -> tuple[str, ...]:
-    """영문 헤드라인 번역 (같은 기사 묶음은 7일간 캐시). 실패하면 원문 그대로."""
-    key = resolve_api_key()
-    if not key or not titles:
-        return titles
-    out = ai_advisor.translate_headlines(list(titles), api_key=key)
-    return tuple(out) if out else titles
+_TR_LOCK = threading.Lock()
+
+
+@st.cache_resource(show_spinner=False)
+def _translation_store() -> dict:
+    """앱 프로세스 공용 번역 저장소. 시작할 때 파일에서 한 번 읽고 메모리에 유지."""
+    try:
+        saved = json.loads(TRANSLATIONS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        saved = {}
+    return {"map": saved if isinstance(saved, dict) else {}, "failed": {}}
+
+
+def _save_translations(tmap: dict) -> None:
+    for k in list(tmap)[: max(0, len(tmap) - TRANSLATION_LIMIT)]:
+        tmap.pop(k, None)
+    CACHE_DIR.mkdir(exist_ok=True)
+    tmp = TRANSLATIONS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(tmap, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, TRANSLATIONS_FILE)
+
+
+def _untranslated(titles: list[str]) -> list[str]:
+    store = _translation_store()
+    now = time.time()
+    return [t for t in dict.fromkeys(titles)
+            if t not in store["map"] and now - store["failed"].get(t, 0) > TRANSLATE_RETRY_SEC]
+
+
+def translate_titles(titles: list[str]) -> dict[str, str]:
+    """영문 헤드라인 → 한국어. 저장소에 없는 헤드라인만 Haiku로 번역하고 결과를 파일에 추가."""
+    store = _translation_store()
+    todo = _untranslated(titles)
+    key = resolve_api_key() if todo else None
+    if todo and key:
+        new = {}
+        for i in range(0, len(todo), TRANSLATE_CHUNK):
+            chunk = todo[i: i + TRANSLATE_CHUNK]
+            out = ai_advisor.translate_headlines(chunk, api_key=key)
+            if out:
+                new.update({t: ko for t, ko in zip(chunk, out) if ko})
+            else:
+                store["failed"].update(dict.fromkeys(chunk, time.time()))
+        if new:
+            with _TR_LOCK:
+                store["map"].update(new)
+                try:
+                    _save_translations(store["map"])
+                except Exception:
+                    pass
+    tmap = store["map"]
+    return {t: tmap[t] for t in titles if tmap.get(t)}
 
 
 def localize_titles(news: list[dict]) -> list[dict]:
     """영문 헤드라인에 'title_ko'(번역)를 붙여 반환. 번역 불가 시 원문 유지."""
-    en_titles = tuple(n["title"] for n in news if ai_advisor.is_mostly_english(n["title"]))
+    en_titles = [n["title"] for n in news if ai_advisor.is_mostly_english(n["title"])]
     ko_map = {}
     if en_titles:
-        with st.spinner(f"영문 헤드라인 {len(en_titles)}개 번역 중..."):
-            ko_map = dict(zip(en_titles, translate_titles(en_titles)))
+        pending = len(_untranslated(en_titles)) if resolve_api_key() else 0
+        if pending:
+            with st.spinner(f"새 영문 헤드라인 {pending}개 번역 중..."):
+                ko_map = translate_titles(en_titles)
+        else:
+            ko_map = translate_titles(en_titles)
     out = []
     for n in news:
         ko = ko_map.get(n["title"])
@@ -240,3 +299,45 @@ def render_news_list(news: list[dict], numbered: bool = False) -> None:
         "".join(news_item_html(n, i + 1 if numbered else None) for i, n in enumerate(news)),
         unsafe_allow_html=True,
     )
+
+
+# ──────────────────────────────────────────────────────────────
+# AI 사용료 표시
+# ──────────────────────────────────────────────────────────────
+@st.cache_data(ttl=3600, show_spinner=False)
+def usd_krw() -> float:
+    """비용 원화 환산용 환율 (1시간 캐시)."""
+    try:
+        import yfinance as yf
+        close = yf.Ticker("KRW=X").history(period="5d")["Close"].dropna()
+        if not close.empty:
+            return float(close.iloc[-1])
+    except Exception:
+        pass
+    return FX_FALLBACK
+
+
+def fmt_cost(usd: float | None, fx: float | None = None) -> str:
+    """USD 비용 → '₩523' 형식 (10원 미만은 소수점 한 자리)."""
+    krw = (usd or 0.0) * (fx or usd_krw())
+    return f"₩{krw:,.0f}" if krw >= 10 else f"₩{krw:,.1f}"
+
+
+def render_usage_sidebar(fx: float | None = None) -> None:
+    """사이드바 맨 아래: 이번 달 AI 사용료 누적 (페이지 마지막에 호출 → 이번 실행분까지 반영)."""
+    fx = fx or usd_krw()
+    s = ai_advisor.usage_summary()
+    with st.sidebar:
+        st.markdown("---")
+        st.markdown("### 💳 이번 달 AI 사용료")
+        st.markdown(
+            f"<div class='card'><div class='label'>{datetime.now():%Y년 %m월} 누적 · {s['calls']}회 호출</div>"
+            f"<div class='value'>{fmt_cost(s['total'], fx)}</div>"
+            f"<div class='delta' style='color:{FLAT}'>&#36;{s['total']:{'.2f' if s['total'] >= 0.01 else '.4f'}}</div></div>",
+            unsafe_allow_html=True,
+        )
+        rows = sorted(s["by_feature"].items(), key=lambda kv: -kv[1]["cost"])
+        if rows:
+            st.markdown("\n".join(f"- {k} {v['count']}회 · {fmt_cost(v['cost'], fx)}" for k, v in rows))
+        st.caption("실제 사용 토큰·검색 횟수 × 공시 단가로 계산한 추정치입니다. "
+                   "정확한 청구액은 Anthropic 콘솔의 Billing에서 확인하세요.")

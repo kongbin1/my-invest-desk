@@ -9,6 +9,7 @@ my_holdings.csv
 my_settings.json
 ai_reports/
 news_briefs/
+cache/
 
 # ── Python / 환경 ──
 .venv/

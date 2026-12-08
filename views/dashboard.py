@@ -18,8 +18,8 @@ import yfinance as yf
 
 import ai_advisor
 from common import (
-    FLAT, DOWN, NEWS_KEYWORDS, STOCKS, UP, HTTP_HEADERS, _num, fetch_news, inject_css,
-    localize_titles, page, render_news_list, resolve_api_key, sidebar_nav,
+    FLAT, DOWN, FX_FALLBACK, NEWS_KEYWORDS, STOCKS, UP, HTTP_HEADERS, _num, fetch_news, fmt_cost, inject_css,
+    localize_titles, page, render_news_list, render_usage_sidebar, resolve_api_key, sidebar_nav,
 )
 from common import h as esc
 
@@ -250,7 +250,6 @@ fx_q = quote_from_history(fx_hist)
 nasdaq_q = quote_from_history(nasdaq_hist)
 sox_q = quote_from_history(sox_hist)
 
-FX_FALLBACK = 1400.0
 fx_rate = fx_q["price"]
 fx_ok = fx_rate is not None
 if not fx_ok:
@@ -572,8 +571,8 @@ def build_macro_snapshot() -> pd.DataFrame:
 
 
 def md_safe(text: str) -> str:
-    """Streamlit 마크다운에서 $가 수식으로 해석되지 않도록 이스케이프."""
-    return text.replace("$", "\\$")
+    """Streamlit 마크다운에서 $가 수식으로, '15~25%'의 ~가 취소선으로 해석되지 않도록 이스케이프."""
+    return text.replace("$", "\\$").replace("~", "\\~")
 
 
 RISK_COLORS = [(3, "#22C55E"), (6, "#F59E0B"), (10, "#F04452")]
@@ -604,7 +603,9 @@ def render_report(res: ai_advisor.AdvisorResult, current_cash_ratio: float) -> N
         with st.expander(f"🔗 AI가 검색해 확인한 자료 {len(res.sources)}개"):
             for src in res.sources:
                 st.markdown(f"- [{md_safe(src['title'])}]({src['url']})")
-    st.caption(f"생성 {res.created_at} · 모델 {res.model} · 웹 검색 {res.searches}회 · 투자 판단의 책임은 본인에게 있습니다.")
+    cost = f" · 비용 {fmt_cost(res.cost_usd, fx_rate)}" if res.cost_usd else ""
+    st.caption(f"생성 {res.created_at} · 모델 {res.model} · 웹 검색 {res.searches}회{cost} · "
+               "투자 판단의 책임은 본인에게 있습니다.")
 
 
 st.markdown("<div class='section-title'>🤖 AI 포트폴리오 어드바이저</div>", unsafe_allow_html=True)
@@ -621,7 +622,14 @@ with st.container(border=True):
     risk_profile = c2.selectbox(
         "투자 성향", risk_options, index=risk_options.index(settings["risk"]) if settings.get("risk") in risk_options else 1
     )
-    depth = c3.selectbox("분석 깊이", ["심층 분석 (high)", "표준 분석 (medium)"])
+    modes = ai_advisor.ANALYSIS_MODES
+    mode_keys = list(modes)
+    saved_mode = settings.get("mode") if settings.get("mode") in modes else ai_advisor.DEFAULT_MODE
+    mode = c3.selectbox(
+        "분석 모드", mode_keys, index=mode_keys.index(saved_mode), format_func=lambda k: modes[k]["label"],
+        help="절약(기본): Sonnet + 웹 검색 최대 8회 · 고급: Opus + 웹 검색 최대 20회. "
+             "고급은 더 깊이 분석하지만 비용이 몇 배 듭니다.",
+    )
     question = st.text_area(
         "AI에게 추가로 물어볼 것 (선택)",
         placeholder="예) 전쟁이 끝날 분위기인데 지금 반도체 비중을 줄이고 현금을 늘려야 할까? 다음 분할 매수 타이밍은?",
@@ -635,7 +643,9 @@ with st.container(border=True):
                  'ANTHROPIC_API_KEY = "sk-ant-..." 로 저장하세요.',
         ) or None
     run_ai = st.button("🧠 AI 포트폴리오 분석 실행", type="primary")
-    st.caption("1회 분석에 약 1~3분, 비용은 보통 수백 원 수준입니다 (Claude Opus 5.5 + 웹 검색).")
+    avg = ai_advisor.average_cost(ai_advisor.F_ANALYSIS, modes[mode]["model"])
+    est = f"이 모드의 최근 평균 비용 {fmt_cost(avg, fx_rate)}" if avg else "실행이 끝나면 실제 비용이 표시됩니다"
+    st.caption(f"1회 분석에 약 1~3분 · {est} · 요약 카드는 분석 답변에 함께 담겨 추가 비용이 없습니다.")
 
 total_asset = total_value + cash_krw
 current_cash_ratio = cash_krw / total_asset * 100 if total_asset > 0 else 0.0
@@ -645,7 +655,7 @@ if run_ai and not api_key:
     run_ai = False
 
 if run_ai:
-    save_settings({"cash_krw": cash_krw, "risk": risk_profile})
+    save_settings({"cash_krw": cash_krw, "risk": risk_profile, "mode": mode})
     ai_pf = pd.DataFrame({
         "종목": pf["종목"], "티커": pf["티커"], "시장": pf["market"],
         "보유수량": pf["qty"], "평단가(원)": pf["avg"],
@@ -667,13 +677,13 @@ if run_ai:
     def _on_text(text: str) -> None:
         now = time.time()
         if now - last_draw["t"] > 0.4:
-            live.markdown(md_safe(text))
+            live.markdown(md_safe(text.split("<brief>")[0]))  # 끝에 붙는 요약 카드 JSON은 숨김
             last_draw["t"] = now
 
     result = ai_advisor.run_advisor(
         user_msg,
         api_key=api_key,
-        effort="high" if depth.startswith("심층") else "medium",
+        mode=mode,
         on_text=_on_text,
         on_status=lambda s: status.update(label=s),
     )
@@ -681,11 +691,18 @@ if run_ai:
     if result.error:
         status.update(label="AI 분석 실패", state="error", expanded=True)
         status.error(result.error)
+        if result.cost_usd:
+            status.caption(f"실패 전까지 사용된 비용: {fmt_cost(result.cost_usd, fx_rate)}")
     else:
-        status.update(label="📝 대시보드 요약 카드 만드는 중…")
-        result.brief = ai_advisor.make_brief(result.text, result.summary, api_key=api_key)
+        if not result.brief:  # 답변에 요약 카드가 빠졌을 때만 Haiku로 보완 (1원 미만)
+            status.update(label="📝 요약 카드 보완 중…")
+            result.brief, extra = ai_advisor.make_brief(result.text, result.summary, api_key=api_key)
+            result.cost_usd += extra
         ai_advisor.save_report(result, REPORTS_DIR)
-        status.update(label=f"AI 분석 완료 · 웹 검색 {result.searches}회", state="complete", expanded=False)
+        status.update(
+            label=f"AI 분석 완료 · 웹 검색 {result.searches}회 · 비용 {fmt_cost(result.cost_usd, fx_rate)}",
+            state="complete", expanded=False,
+        )
         with st.expander("AI에게 전달한 시장 지표 보기"):
             st.dataframe(macro_df, hide_index=True, width="stretch")
 
@@ -773,12 +790,14 @@ if res and not res.brief and pick is not None and api_key:
         tried.add(str(pick))
         with brief_slot:
             with st.spinner("AI 리포트를 요약 카드로 정리하는 중..."):
-                res.brief = ai_advisor.make_brief(res.text, res.summary, api_key=api_key)
+                res.brief, _ = ai_advisor.make_brief(res.text, res.summary, api_key=api_key)
         if res.brief:
             ai_advisor.update_report(pick, res)
 
 with brief_slot:
     render_brief_panel(res)
+
+render_usage_sidebar(fx_rate)
 
 st.markdown("---")
 st.caption(

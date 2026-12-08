@@ -5,7 +5,7 @@
 ![status](https://img.shields.io/badge/status-개발%20중-orange)
 ![python](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white)
 ![streamlit](https://img.shields.io/badge/Streamlit-1.68-FF4B4B?logo=streamlit&logoColor=white)
-![claude](https://img.shields.io/badge/AI-Claude%20Opus%205.5-D97757)
+![claude](https://img.shields.io/badge/AI-Claude%20Sonnet%20%C2%B7%20Opus%20%C2%B7%20Haiku-D97757)
 
 삼성전자·SK하이닉스 같은 국내 주식과 엔비디아·팔란티어 같은 미국 주식을 함께 보유하면,
 환율 때문에 "지금 내 계좌가 실제로 어떻게 구성돼 있는지"를 한눈에 보기 어렵습니다.
@@ -96,13 +96,14 @@ AI가 **웹 검색으로 최신 상황을 직접 확인**한 뒤 리포트를 �
 | 데이터 처리 | pandas, NumPy |
 | 시세·지표 | yfinance, FinanceDataReader (폴백), 네이버 증권 (국내 PER/PBR) |
 | 뉴스 | Google News RSS + feedparser |
-| AI | Anthropic Claude API — `claude-opus-5-5` |
+| AI | Anthropic Claude API — `claude-sonnet-5-5` (분석·브리핑), `claude-opus-5-5` (고급 분석), `claude-haiku-5-5` (번역) |
 
 **Claude API 활용 포인트**
 - **웹 검색 도구**로 CPI·금리·지정학·애널리스트 의견 등 실시간 정보 확인
 - **구조화 출력(JSON Schema)** 으로 요약 카드·뉴스 브리핑을 항상 일정한 형식으로 생성
 - 리포트는 **스트리밍**으로 작성 과정을 실시간 표시
 - 답변 거절 시 다른 모델로 넘어가는 **서버 측 폴백** 적용
+- 작업 난이도에 맞춰 **모델을 나눠 사용** — 분석은 Sonnet(필요할 때만 Opus), 단순 번역은 Haiku
 
 ---
 
@@ -126,7 +127,7 @@ my-invest-desk/
 ## 💡 설계하면서 신경 쓴 부분
 
 - **데이터 안정성**: 시세는 yfinance → FinanceDataReader 순으로 폴백, PER/PBR은 네이버 증권 → yfinance 순. 일부 데이터를 못 불러와도 앱이 멈추지 않고 경고만 표시
-- **비용 관리**: AI 리포트와 뉴스 브리핑은 파일로 저장해 다시 볼 때 재호출하지 않음. 번역은 7일, 시세는 5분, 뉴스는 10분 캐시
+- **비용 관리**: 요약 카드는 분석 답변에 함께 담아 추가 호출을 없앰. 뉴스 브리핑은 버튼을 누를 때만 생성하고, 한 번 번역한 헤드라인은 계속 저장해 새 기사만 번역. 호출마다 실제 비용을 계산해 화면과 사이드바(이번 달 누적)에 표시
 - **원화 기준 통일**: 미국 주식 평단가도 원화로 입력하고, 차트는 날짜별 환율로 환산해 실제 체감 수익률을 그대로 반영
 - **보안·개인정보**: API 키와 보유 내역·분석 기록은 저장소에 포함하지 않음 (`.gitignore`)
 
@@ -136,7 +137,7 @@ my-invest-desk/
 
 - [ ] 추적 종목을 설정 파일로 자유롭게 추가·변경
 - [ ] AI 판정 기록과 **사후 성과 추적** ("관망 판정 이후 실제 수익률은?")
-- [ ] AI 호출별 실제 비용 표시, 뉴스 브리핑 수동 실행 옵션
+- [x] AI 호출별 실제 비용 표시, 뉴스 브리핑 수동 실행
 - [ ] 공개 배포를 위한 설치·사용 가이드 정리
 
 ---
