@@ -869,7 +869,7 @@ def render_rebalancer() -> None:
         k2.markdown(card("총 매도", krw_short(s["sell"]),
                          f"{(orders['shares'] < 0).sum()}종목 · ₩{s['sell']:,.0f}", DOWN), unsafe_allow_html=True)
         k3.markdown(card("주문 후 현금", krw_short(s["new_cash"]),
-                         f"{s['cash_w']:.1f}% → {s['new_cash_w']:.1f}% (목표 {s['target_cash_w']:.1f}%)"),
+                         f"{s['new_cash_w']:.1f}% (목표 {s['target_cash_w']:.1f}%)"),
                     unsafe_allow_html=True)
         k4.markdown(card("주문 건수", f"{s['trades']}건", f"허용 오차 ±{tol:g}%p"), unsafe_allow_html=True)
         st.write("")
