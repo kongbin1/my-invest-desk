@@ -3,49 +3,39 @@
 """
 from __future__ import annotations
 
-import json
 import re
 import time
-from datetime import date, datetime, timedelta
-from pathlib import Path
+from datetime import datetime
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-import requests
 import streamlit as st
-import yfinance as yf
 
 import ai_advisor
+import pnl
+import rebalance
+import store
 from common import (
-    FLAT, DOWN, FX_FALLBACK, NEWS_KEYWORDS, STOCKS, UP, HTTP_HEADERS, _num, fetch_news, fmt_cost, inject_css,
-    localize_titles, page, render_news_list, render_usage_sidebar, resolve_api_key, sidebar_nav,
+    FLAT, DOWN, FX_FALLBACK, UP, _num, fetch_history, fetch_news, fetch_valuation, fmt_cost, get_stocks,
+    inject_css, localize_titles, news_keyword_options, page, render_news_list, render_usage_sidebar,
+    resolve_api_key, sidebar_nav, stock_color,
 )
 from common import h as esc
-
-try:
-    import FinanceDataReader as fdr
-except Exception:  # FDR 미설치/로드 실패 시에도 앱은 동작
-    fdr = None
+from market import MDD_THRESHOLD, PER_THRESHOLD, quote_from_history, signal_reasons
 
 # ──────────────────────────────────────────────────────────────
 # 기본 설정
 # ──────────────────────────────────────────────────────────────
 st.set_page_config(page_title="My Invest Desk", page_icon="📊", layout="wide")
 
-BASE_DIR = Path(__file__).resolve().parent.parent  # 프로젝트 루트
-HOLDINGS_FILE = BASE_DIR / "my_holdings.csv"
-SETTINGS_FILE = BASE_DIR / "my_settings.json"
-REPORTS_DIR = BASE_DIR / "ai_reports"
-
-MDD_THRESHOLD = -20.0  # 52주 고점 대비 -20% 이하
-PER_THRESHOLD = 5.0    # PER 5배 이하
-
-PALETTE = ["#3B82F6", "#22C55E", "#F59E0B", "#A855F7", "#EF4444", "#14B8A6"]
+HOLDINGS_FILE = store.HOLDINGS_FILE
+REPORTS_DIR = store.REPORTS_DIR
 MARKET_COLORS = {"한국 주식": "#3B82F6", "미국 주식": "#F59E0B"}
 
 inject_css()
 sidebar_nav()
+STOCKS = get_stocks()  # 종목 관리 페이지에서 편집한 추적 종목
 
 
 # ──────────────────────────────────────────────────────────────
@@ -68,127 +58,13 @@ def card(label: str, value: str, delta: str = "", delta_color: str = FLAT) -> st
     return f'<div class="card"><div class="label">{label}</div><div class="value">{value}</div>{delta_html}</div>'
 
 
-def _clean_history(df: pd.DataFrame | None) -> pd.DataFrame:
-    if df is None or df.empty or "Close" not in df.columns:
-        return pd.DataFrame()
-    df = df.copy()
-    df.index = pd.to_datetime(df.index)
-    if df.index.tz is not None:
-        df.index = df.index.tz_localize(None)
-    df = df[~df.index.duplicated(keep="last")].sort_index()
-    df = df.dropna(subset=["Close"])
-    if "High" not in df.columns:
-        df["High"] = df["Close"]
-    return df
-
-
-# ──────────────────────────────────────────────────────────────
-# 데이터 로딩 (yfinance 우선 → FinanceDataReader 폴백)
-# ──────────────────────────────────────────────────────────────
-@st.cache_data(ttl=300, show_spinner=False)
-def fetch_history(ticker: str, fdr_code: str | None, days: int = 1100) -> pd.DataFrame:
-    start = date.today() - timedelta(days=days)
-    df = pd.DataFrame()
-    try:
-        df = _clean_history(yf.Ticker(ticker).history(start=start, auto_adjust=False))
-    except Exception:
-        df = pd.DataFrame()
-    if df.empty and fdr is not None and fdr_code:
-        try:
-            df = _clean_history(fdr.DataReader(fdr_code, start))
-        except Exception:
-            df = pd.DataFrame()
-    return df
-
-
-def quote_from_history(df: pd.DataFrame) -> dict:
-    """현재가, 전일 대비 등락률, 52주 최고가, 고점 대비 하락률 계산."""
-    out = {"price": None, "chg_pct": None, "high52": None, "mdd": None}
-    if df.empty:
-        return out
-    close = df["Close"]
-    price = _num(close.iloc[-1])
-    prev = _num(close.iloc[-2]) if len(close) > 1 else None
-    last_year = df[df.index >= df.index[-1] - pd.Timedelta(days=365)]
-    high52 = _num(last_year["High"].max())
-    out["price"] = price
-    if price is not None and prev:
-        out["chg_pct"] = (price / prev - 1) * 100
-    if price is not None and high52:
-        out["high52"] = high52
-        out["mdd"] = (price / high52 - 1) * 100
-    return out
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_naver_valuation(code: str) -> dict:
-    """네이버 증권(모바일 API)에서 PER/PBR/추정PER 조회 — 한국 종목용."""
-    out = {"per": None, "pbr": None, "fper": None}
-    key_map = {"per": "per", "pbr": "pbr", "cnsPer": "fper"}
-    try:
-        r = requests.get(f"https://m.stock.naver.com/api/stock/{code}/integration", headers=HTTP_HEADERS, timeout=8)
-        r.raise_for_status()
-        for item in r.json().get("totalInfos", []):
-            k = key_map.get(item.get("code"))
-            if k:
-                m = re.search(r"-?[\d,]+\.?\d*", str(item.get("value", "")))
-                out[k] = _num(m.group().replace(",", "")) if m else None
-    except Exception:
-        pass
-    return out
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_valuation(ticker: str, naver_code: str | None) -> dict:
-    """PER(trailing)/PBR/선행PER. 한국 종목은 네이버 우선, 미국 종목은 yfinance."""
-    out = {"per": None, "pbr": None, "fper": None}
-    if naver_code:
-        out.update(fetch_naver_valuation(naver_code))
-    if any(v is None for v in out.values()):
-        try:
-            info = yf.Ticker(ticker).info or {}
-            yv = {"per": info.get("trailingPE"), "pbr": info.get("priceToBook"), "fper": info.get("forwardPE")}
-            for k, v in yv.items():
-                if out[k] is None:
-                    out[k] = _num(v)
-        except Exception:
-            pass
-    return out
-
-
-# ──────────────────────────────────────────────────────────────
-# 보유 현황 CSV
-# ──────────────────────────────────────────────────────────────
-def default_holdings() -> pd.DataFrame:
-    return pd.DataFrame(
-        {
-            "티커": list(STOCKS),
-            "종목명": [m["name"] for m in STOCKS.values()],
-            "보유수량": 0.0,
-            "평균매수단가": 0.0,
-        }
-    )
-
-
-def save_holdings(df: pd.DataFrame) -> None:
-    df[["티커", "종목명", "보유수량", "평균매수단가"]].to_csv(HOLDINGS_FILE, index=False, encoding="utf-8-sig")
-
-
 def load_holdings() -> pd.DataFrame:
-    base = default_holdings()
-    if not HOLDINGS_FILE.exists():
-        save_holdings(base)
-        return base
     try:
-        saved = pd.read_csv(HOLDINGS_FILE, dtype={"티커": str}, encoding="utf-8-sig")
-        saved = saved[["티커", "보유수량", "평균매수단가"]]
-        merged = base[["티커", "종목명"]].merge(saved, on="티커", how="left")
-        for col in ("보유수량", "평균매수단가"):
-            merged[col] = pd.to_numeric(merged[col], errors="coerce").fillna(0.0).clip(lower=0)
-        return merged
+        return store.load_holdings(STOCKS)
     except Exception as exc:
         st.sidebar.warning(f"my_holdings.csv를 읽지 못해 0으로 초기화된 값을 사용합니다. ({exc})")
-        return base
+        return pd.DataFrame({"티커": list(STOCKS), "종목명": [m["name"] for m in STOCKS.values()],
+                             "보유수량": 0.0, "평균매수단가": 0.0, "매수환율": 0.0})
 
 
 # ──────────────────────────────────────────────────────────────
@@ -220,19 +96,28 @@ with st.sidebar:
                 "평단가 (₩)", min_value=0.0, value=float(row["평균매수단가"]),
                 step=100.0, format="%.0f", key=f"avg_{row['티커']}",
             )
-            new_rows.append({"티커": row["티커"], "종목명": meta["name"], "보유수량": qty, "평균매수단가": avg})
+            fx_buy = 0.0
+            if not is_kr:
+                fx_buy = st.number_input(
+                    "매수 환율 (₩/$, 선택)", min_value=0.0, max_value=5000.0, value=float(row["매수환율"]),
+                    step=1.0, format="%.2f", key=f"fxb_{row['티커']}",
+                    help="평단가로 살 때의 원/달러 환율 (여러 번 샀다면 평균 — 증권사 앱의 '매입환율'). "
+                         "넣으면 손익을 주가 효과와 환율 효과로 나눠 보여줍니다. 모르면 0으로 두세요.",
+                )
+            new_rows.append({"티커": row["티커"], "종목명": meta["name"], "보유수량": qty, "평균매수단가": avg,
+                             "매수환율": fx_buy})
         submitted = st.form_submit_button("💾 저장하기", type="primary", width="stretch")
 
     if submitted:
         holdings = pd.DataFrame(new_rows)
         try:
-            save_holdings(holdings)
+            store.save_holdings(holdings)
             st.success("my_holdings.csv에 저장했습니다.")
         except Exception as exc:
             st.error(f"저장 실패: {exc}")
 
     st.markdown("---")
-    st.caption(f"💾 저장 위치: `{HOLDINGS_FILE.name}`")
+    st.caption(f"💾 저장 위치: `{HOLDINGS_FILE.name}` · 종목 추가·삭제는 ⚙️ 종목 관리에서")
     st.caption("시세 5분 · 밸류에이션 1시간 · 뉴스 10분 캐시")
 
 
@@ -268,21 +153,17 @@ for _, h in holdings.iterrows():
     value_krw = qty * (q["price"] or 0.0) * mult
     price_krw = q["price"] * mult if q["price"] is not None else None
     pnl_pct = (value_krw / cost_krw - 1) * 100 if cost_krw > 0 and q["price"] else None
+    fx_buy = float(h.get("매수환율") or 0.0)
+    fx_split = pnl.split_fx(qty, avg, fx_buy, q["price"], fx_rate) if meta["market"] == "US" and fx_ok else None
 
-    reasons = []
-    if q["mdd"] is not None and q["mdd"] <= MDD_THRESHOLD:
-        reasons.append(f"고점대비 {q['mdd']:.1f}%")
-    if v["per"] is not None and 0 < v["per"] <= PER_THRESHOLD:
-        reasons.append(f"PER {v['per']:.1f}배")
-    elif v["fper"] is not None and 0 < v["fper"] <= PER_THRESHOLD:
-        reasons.append(f"선행PER {v['fper']:.1f}배")
-
+    reasons = signal_reasons(q, v)
     rows.append(
         {
             "티커": t, "종목": meta["name"], "market": meta["market"],
             "price": q["price"], "price_krw": price_krw, "chg_pct": q["chg_pct"], "mdd": q["mdd"],
             "per": v["per"], "fper": v["fper"], "pbr": v["pbr"], "qty": qty, "avg": avg,
             "cost_krw": cost_krw, "value_krw": value_krw, "pnl_pct": pnl_pct,
+            "fx_buy": fx_buy, "fx_split": fx_split,
             "signal": bool(reasons), "reason": " · ".join(reasons),
         }
     )
@@ -416,6 +297,87 @@ st.dataframe(
     },
 )
 
+
+# ──────────────────────────────────────────────────────────────
+# 미국 주식 손익 분리: 주가 효과 vs 환율 효과
+# ──────────────────────────────────────────────────────────────
+def won(v: float) -> str:
+    return f"{'+' if v > 0 else ('-' if v < 0 else '')}₩{abs(v):,.0f}"
+
+
+def render_fx_split() -> None:
+    us = pf[(pf["market"] == "US") & (pf["qty"] > 0)].reset_index(drop=True)
+    if us.empty:
+        return
+    st.markdown("<div class='section-title'>💱 미국 주식 손익 분리 — 주가 효과 vs 환율 효과</div>", unsafe_allow_html=True)
+    if not fx_ok:
+        st.caption("원/달러 환율을 불러오지 못해 이번에는 나눠 계산하지 않습니다.")
+        return
+    has = us[[s is not None for s in us["fx_split"]]].reset_index(drop=True)
+    missing = [n for n, s in zip(us["종목"], us["fx_split"]) if s is None]
+    if has.empty:
+        st.info("미국 주식의 원화 손익을 '주가가 올라서 번 돈'과 '환율이 올라서 번 돈'으로 나눠 볼 수 있습니다. "
+                "왼쪽 **내 보유 현황 입력**에서 미국 종목의 **매수 환율**(증권사 앱의 '매입환율')을 넣고 저장하세요.")
+        return
+
+    agg = pnl.summarize(list(has["fx_split"]))
+    usd_cost = sum(s["cost"] / s["fx_buy"] for s in has["fx_split"])
+    avg_fx = agg["cost"] / usd_cost if usd_cost else None  # 원금 가중 평균 매수 환율
+    k1, k2, k3, k4 = st.columns(4)
+    k1.markdown(card("미국 주식 원화 손익", won(agg["total"]), f"원금 대비 {agg['total_pct']:+.2f}%",
+                     color_of(agg["total"])), unsafe_allow_html=True)
+    k2.markdown(card("📈 주가 효과", won(agg["price_effect"]), f"{agg['price_effect_pct']:+.2f}%p · 환율이 그대로였다면",
+                     color_of(agg["price_effect"])), unsafe_allow_html=True)
+    k3.markdown(card("💱 환율 효과", won(agg["fx_effect"]), f"{agg['fx_effect_pct']:+.2f}%p · 환율 변화가 더한 몫",
+                     color_of(agg["fx_effect"])), unsafe_allow_html=True)
+    fx_chg = (fx_rate / avg_fx - 1) * 100 if avg_fx else None
+    k4.markdown(card("평균 매수 환율 → 현재", f"₩{avg_fx:,.0f} → ₩{fx_rate:,.0f}",
+                     f"환율 {fx_chg:+.2f}%" if fx_chg is not None else "", color_of(fx_chg)), unsafe_allow_html=True)
+
+    # 한 줄 해석
+    pe, fe, tot = agg["price_effect"], agg["fx_effect"], agg["total"]
+    if abs(fe) >= 1:
+        msg = (f"매수 때보다 환율이 {'올라' if fe > 0 else '내려'} 원화 손익에 **₩{abs(fe):,.0f}**을 "
+               f"{'더했습니다' if fe > 0 else '깎았습니다'}.")
+        if pe < 0 < tot:
+            msg += " 주가로는 손해지만 환율 덕분에 원화로는 이익입니다."
+        elif pe > 0 > tot:
+            msg += " 주가로는 이익이지만 환율 때문에 원화로는 손해입니다."
+        elif tot > 0 and fe > 0:
+            msg += f" 전체 이익의 **{fe / tot * 100:.0f}%**가 환율 몫입니다."
+        st.markdown(msg)
+
+    view = pd.DataFrame({
+        "종목": has["종목"],
+        "달러 평단": [f"${s['avg_usd']:,.2f}" for s in has["fx_split"]],
+        "현재가": [f"${s['price_usd']:,.2f}" for s in has["fx_split"]],
+        "달러 수익률": [f"{s['price_ret']:+.2f}%" for s in has["fx_split"]],
+        "매수 → 현재 환율": [f"₩{s['fx_buy']:,.0f} → ₩{s['fx_now']:,.0f} ({s['fx_ret']:+.1f}%)" for s in has["fx_split"]],
+        "주가 효과": [won(s["price_effect"]) for s in has["fx_split"]],
+        "환율 효과": [won(s["fx_effect"]) for s in has["fx_split"]],
+        "원화 손익": [f"{won(s['total'])} ({s['total_pct']:+.2f}%)" for s in has["fx_split"]],
+    })
+    keys = {"달러 수익률": "price_ret", "매수 → 현재 환율": "fx_ret", "주가 효과": "price_effect",
+            "환율 효과": "fx_effect", "원화 손익": "total"}
+
+    def _style(df: pd.DataFrame) -> pd.DataFrame:
+        css = pd.DataFrame("", index=df.index, columns=df.columns)
+        for i in df.index:
+            for col, k in keys.items():
+                css.at[i, col] = f"color: {color_of(has.at[i, 'fx_split'][k])};"
+        return css
+
+    st.dataframe(view.style.apply(_style, axis=None), hide_index=True, width="stretch",
+                 column_config={c: st.column_config.TextColumn(c, alignment="right") for c in list(view.columns)[1:]})
+    st.caption("주가 효과 = 수량 × (현재 달러가 − 달러 평단) × 매수 환율 · 환율 효과 = 수량 × 현재 달러가 × (현재 환율 − 매수 환율) · "
+               "둘을 더하면 원화 손익과 정확히 같습니다. 달러 평단 = 원화 평단가 ÷ 매수 환율.")
+    if missing:
+        st.caption(f"매수 환율이나 평단가를 넣지 않아 빠진 종목: {', '.join(missing)} — "
+                   "왼쪽 '내 보유 현황 입력'에서 넣을 수 있습니다.")
+
+
+render_fx_split()
+
 # ──────────────────────────────────────────────────────────────
 # 하단: 좌측 비중 도넛 / 우측 차트 & 뉴스
 # ──────────────────────────────────────────────────────────────
@@ -458,7 +420,7 @@ with left:
             )
         with d2:
             st.markdown("**종목별 비중**")
-            colors = [PALETTE[list(STOCKS).index(t)] for t in held["티커"]]
+            colors = [stock_color(STOCKS, t) for t in held["티커"]]
             st.plotly_chart(
                 donut(held["종목"].tolist(), held["value_krw"].tolist(), colors, f"{len(held)}개 종목"),
                 width="stretch", config={"displayModeBar": False},
@@ -524,7 +486,7 @@ with right:
     # 뉴스
     st.markdown("**📰 최신 뉴스 헤드라인**")
     default_kw = list(dict.fromkeys(meta["news"]))
-    options = list(dict.fromkeys(default_kw + NEWS_KEYWORDS))
+    options = news_keyword_options(STOCKS, default_kw)
     kws = st.multiselect("뉴스 키워드", options, default=default_kw, key=f"kw_{sel}", label_visibility="collapsed")
     query = " OR ".join(kws) if kws else meta["name"]
     news = localize_titles(fetch_news(query, 5, "ko"))
@@ -536,18 +498,21 @@ with right:
 # ──────────────────────────────────────────────────────────────
 # AI 포트폴리오 어드바이저
 # ──────────────────────────────────────────────────────────────
-def load_settings() -> dict:
-    try:
-        return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+load_settings, save_settings = store.load_settings, store.save_settings
 
 
-def save_settings(data: dict) -> None:
-    try:
-        SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+def portfolio_snapshot() -> dict:
+    """분석 시점의 보유 현황 — 리밸런싱 계산기의 '리포트 이후 변화' 경고와 AI 판정 성과 추적에 사용."""
+    return {
+        "cash": cash_krw, "total": total_asset, "fx": fx_rate,
+        "stocks": {
+            r["티커"]: {"name": r["종목"], "market": r["market"], "qty": float(r["qty"]),
+                       "price": _num(r["price"]), "price_krw": _num(r["price_krw"]),
+                       "value_krw": float(r["value_krw"]),
+                       "weight": float(r["value_krw"]) / total_asset * 100 if total_asset > 0 else 0.0}
+            for _, r in pf.iterrows()
+        },
+    }
 
 
 def build_macro_snapshot() -> pd.DataFrame:
@@ -698,6 +663,7 @@ if run_ai:
             status.update(label="📝 요약 카드 보완 중…")
             result.brief, extra = ai_advisor.make_brief(result.text, result.summary, api_key=api_key)
             result.cost_usd += extra
+        result.snapshot = portfolio_snapshot()
         ai_advisor.save_report(result, REPORTS_DIR)
         status.update(
             label=f"AI 분석 완료 · 웹 검색 {result.searches}회 · 비용 {fmt_cost(result.cost_usd, fx_rate)}",
@@ -796,6 +762,160 @@ if res and not res.brief and pick is not None and api_key:
 
 with brief_slot:
     render_brief_panel(res)
+
+
+# ──────────────────────────────────────────────────────────────
+# 리밸런싱 계산기
+# ──────────────────────────────────────────────────────────────
+def krw_short(v: float) -> str:
+    """카드용 짧은 원화 표기: 1.52억 / 1,525만 / 9,800."""
+    a = abs(v)
+    sign = "-" if v < 0 else ""
+    if a >= 1e8:
+        return f"{sign}₩{a / 1e8:,.2f}억"
+    if a >= 1e5:
+        return f"{sign}₩{a / 1e4:,.0f}만"
+    return f"{sign}₩{a:,.0f}"
+
+
+def _fmt_shares(s: float) -> str:
+    return f"{abs(s):,.0f}" if float(s).is_integer() else f"{abs(s):,.4f}".rstrip("0").rstrip(".")
+
+
+def render_rebalancer() -> None:
+    st.markdown("<div class='section-title'>🧮 리밸런싱 계산기</div>", unsafe_allow_html=True)
+    st.caption("목표 비중(현금 포함 총자산 대비 %)을 정하면 종목별로 몇 주를 사고팔아야 하는지 계산합니다. "
+               f"현금은 위 AI 어드바이저의 '현재 보유 현금'(₩{cash_krw:,.0f})을 씁니다.")
+    if total_asset <= 0:
+        st.info("보유 수량이나 현금을 입력하면 계산할 수 있습니다.")
+        return
+
+    tickers = list(pf["티커"])
+    current_w = {t: v / total_asset * 100 for t, v in zip(tickers, pf["value_krw"])}
+    saved = {t: float(w) for t, w in (settings.get("rebalance_targets") or {}).items() if t in current_w}
+    ai_w, ai_cash, ai_src = (rebalance.ai_targets(res.brief, res.summary, STOCKS, res.text, current_w)
+                             if res else ({}, None, ""))
+
+    presets = {"current": "현재 비중"}
+    if saved:
+        presets["saved"] = "저장한 목표"
+    if ai_w or ai_cash is not None:
+        presets["ai"] = f"AI 제안 ({res.created_at})"
+    presets["equal"] = "균등 분배"
+    default = "saved" if saved else ("ai" if "ai" in presets else "current")
+
+    c1, c2, c3 = st.columns([2.4, 1, 1], vertical_alignment="bottom")
+    preset = c1.segmented_control("목표 비중 시작값", list(presets), format_func=presets.get,
+                                  default=default, key="rb_preset") or default
+    tol = c2.number_input("허용 오차 (%p)", min_value=0.0, max_value=10.0, value=1.0, step=0.5,
+                          help="목표와의 차이가 이 값보다 작은 종목은 주문하지 않습니다")
+    frac = c3.toggle("미국 주식 소수점 매매", value=False, help="증권사가 소수점 매매를 지원하면 켜세요")
+
+    if preset == "saved":
+        base = {t: saved.get(t, current_w[t]) for t in tickers}
+    elif preset == "ai":
+        base = rebalance.fill_targets(current_w, ai_w, ai_cash)
+    elif preset == "equal":
+        room = 100 - current_cash_ratio
+        base = {t: room / len(tickers) for t in tickers}
+    else:
+        base = current_w
+    if preset == "ai":
+        src = {"targets": "리포트의 목표 비중", "table": "리포트 '조율 제안' 표의 목표 비중(범위는 중간값)",
+               "actions": "요약 카드 문구에서 읽은 목표 비중"}.get(ai_src, "AI 권장 현금 비중")
+        st.caption(f"출처: {src}. AI가 정한 비중은 그대로 두고, 언급하지 않은 종목만 남는 비중에 맞춰 조정했습니다.")
+        changed = rebalance.drift(rebalance.report_weights(res.snapshot, res.text, STOCKS), current_w)
+        if changed:
+            ex = ", ".join(f"{STOCKS[t]['name']} {a:.1f}% → {b:.1f}%" for t, a, b in changed[:3])
+            st.warning(f"⚠️ 이 리포트({res.created_at}) 이후 보유 구성이 크게 바뀌었습니다 ({ex}). "
+                       "목표 비중이 지금 구성과 맞지 않을 수 있으니, 새로 분석하는 것을 권합니다.")
+
+    left_col, right_col = st.columns([1, 2.3], gap="medium")
+    with left_col:
+        editor = pd.DataFrame({
+            "종목": pf["종목"],
+            "현재": [round(current_w[t], 1) for t in tickers],
+            "목표": [round(base[t], 1) for t in tickers],
+        })
+        edited = st.data_editor(
+            editor, key=f"rb_editor_{preset}_{res.created_at if res else ''}", hide_index=True, width="stretch",
+            disabled=["종목", "현재"],
+            column_config={
+                "현재": st.column_config.NumberColumn("현재 %", format="%.1f"),
+                "목표": st.column_config.NumberColumn("목표 % ✏️", min_value=0.0, max_value=100.0, step=0.5,
+                                                    format="%.1f", required=True),
+            },
+        )
+        targets = {t: float(w or 0) for t, w in zip(tickers, edited["목표"])}
+        stock_sum = sum(targets.values())
+        cash_tgt = 100 - stock_sum
+        color = DOWN if cash_tgt < -0.05 else FLAT
+        st.markdown(f"<div class='muted'>주식 목표 합계 <b>{stock_sum:.1f}%</b> · 현금 목표 "
+                    f"<b style='color:{color}'>{cash_tgt:.1f}%</b> (현재 {current_cash_ratio:.1f}%)</div>",
+                    unsafe_allow_html=True)
+        if st.button("💾 이 목표 비중 저장", width="stretch", disabled=cash_tgt < -0.05):
+            save_settings({"rebalance_targets": {t: round(w, 2) for t, w in targets.items()}})
+            st.toast("목표 비중을 저장했습니다. 다음에 '저장한 목표'로 불러올 수 있어요.", icon="✅")
+
+    with right_col:
+        if cash_tgt < -0.05:
+            st.error(f"목표 비중 합계가 100%를 넘습니다 ({stock_sum:.1f}%). 현금 목표가 0% 이상이 되도록 줄여 주세요.")
+            return
+        cols = ["티커", "종목", "market", "qty", "price_krw", "value_krw"]
+        orders, s = rebalance.compute_orders(pf[cols], cash_krw, targets, tol, frac)
+        k1, k2, k3, k4 = st.columns(4)
+        k1.markdown(card("총 매수", krw_short(s["buy"]),
+                         f"{(orders['shares'] > 0).sum()}종목 · ₩{s['buy']:,.0f}", UP), unsafe_allow_html=True)
+        k2.markdown(card("총 매도", krw_short(s["sell"]),
+                         f"{(orders['shares'] < 0).sum()}종목 · ₩{s['sell']:,.0f}", DOWN), unsafe_allow_html=True)
+        k3.markdown(card("주문 후 현금", krw_short(s["new_cash"]),
+                         f"{s['cash_w']:.1f}% → {s['new_cash_w']:.1f}% (목표 {s['target_cash_w']:.1f}%)"),
+                    unsafe_allow_html=True)
+        k4.markdown(card("주문 건수", f"{s['trades']}건", f"허용 오차 ±{tol:g}%p"), unsafe_allow_html=True)
+        st.write("")
+
+        def _order(r) -> str:
+            if r["shares"] > 0:
+                return f"매수 {_fmt_shares(r['shares'])}주"
+            if r["shares"] < 0:
+                return f"매도 {_fmt_shares(r['shares'])}주"
+            return "–" if _num(r["price_krw"]) else "시세 없음"
+
+        view = pd.DataFrame({
+            "종목": orders["종목"],
+            "현재가": [f"₩{_num(p):,.0f}" if _num(p) else "N/A" for p in orders["price_krw"]],
+            "보유": [_fmt_shares(q) if q else "-" for q in orders["qty"]],
+            "현재 → 목표": [f"{c:.1f}% → {t:.1f}%" for c, t in zip(orders["cur_w"], orders["tgt_w"])],
+            "주문": [_order(r) for _, r in orders.iterrows()],
+            "주문 금액": [f"{'+' if a > 0 else '-'}₩{abs(a):,.0f}" if a else "-" for a in orders["amount"]],
+            "주문 후 비중": [f"{w:.1f}%" for w in orders["new_w"]],
+        })
+
+        def _style(df: pd.DataFrame) -> pd.DataFrame:
+            css = pd.DataFrame("", index=df.index, columns=df.columns)
+            for i in df.index:
+                sh = orders.at[i, "shares"]
+                if sh:
+                    c = UP if sh > 0 else DOWN
+                    css.loc[i, ["주문", "주문 금액"]] = f"color: {c}; font-weight: 700;"
+            return css
+
+        st.dataframe(
+            view.style.apply(_style, axis=None), hide_index=True, width="stretch",
+            column_config={c: st.column_config.TextColumn(c, alignment="right")
+                           for c in ["현재가", "보유", "현재 → 목표", "주문", "주문 금액", "주문 후 비중"]},
+        )
+        extra = ""
+        if s["added"]:
+            extra = f" 내림 계산으로 남은 현금으로 목표에 가장 모자란 종목을 {s['added']}주 더 샀습니다."
+        if s["trimmed"]:
+            extra += " 매도 수량을 내림한 만큼 현금이 모자라 매수 일부를 줄였습니다."
+        st.caption("수수료·세금·호가 차이는 반영하지 않은 추정치입니다. 미국 주식은 현재 환율로 원화 환산했고, "
+                   "주문 수량은 0주 쪽으로 내림한 뒤 목표 현금보다 남는 돈은 목표에 모자란 종목을 1주씩 더 사는 데 씁니다 "
+                   "(그 1주가 목표에 더 가까워질 때만)." + extra)
+
+
+render_rebalancer()
 
 render_usage_sidebar(fx_rate)
 

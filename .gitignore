@@ -7,6 +7,8 @@
 # ── 개인 데이터 (보유 종목·현금·AI 분석 기록) ──
 my_holdings.csv
 my_settings.json
+my_watchlist.json
+my_alerts.json
 ai_reports/
 news_briefs/
 cache/

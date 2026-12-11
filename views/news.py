@@ -15,16 +15,18 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import ai_advisor  # noqa: E402
+import store  # noqa: E402
 from common import (  # noqa: E402
-    DOWN, FLAT, NEWS_KEYWORDS, STOCKS, UP, fetch_stock_news, fmt_cost, h, inject_css, kst_time, localize_titles,
-    render_news_list, render_usage_sidebar, resolve_api_key, sidebar_nav,
+    DOWN, FLAT, UP, fetch_stock_news, fmt_cost, get_stocks, h, inject_css, kst_time, localize_titles,
+    news_keyword_options, render_news_list, render_usage_sidebar, resolve_api_key, sidebar_nav,
 )
 
 st.set_page_config(page_title="뉴스 센터 · My Invest Desk", page_icon="📰", layout="wide")
 inject_css()
 sidebar_nav()
 
-BRIEF_DIR = ROOT / "news_briefs"
+STOCKS = get_stocks()
+BRIEF_DIR = store.BRIEF_DIR
 STANCE_COLORS = {"강세": UP, "다소 강세": "#F97316", "중립": FLAT, "다소 약세": "#60A5FA", "약세": DOWN}
 NEWS_COUNT = 30
 
@@ -42,7 +44,7 @@ if "news_ticker_req" in st.session_state:
     st.session_state["news_sel"] = st.session_state.pop("news_ticker_req")
 if st.session_state.get("news_sel") not in tickers:
     st.session_state["news_sel"] = tickers[0]
-if "news_last" not in st.session_state:
+if st.session_state.get("news_last") not in tickers:  # 처음 열었거나 종목 관리에서 삭제된 경우
     st.session_state["news_last"] = st.session_state["news_sel"]
 
 st.markdown("# 📰 뉴스 센터")
@@ -59,12 +61,16 @@ meta = STOCKS[sel]
 f1, f2 = st.columns([3, 1])
 default_kw = list(dict.fromkeys(meta["news"]))
 kws = f1.multiselect(
-    "국내 뉴스 검색 키워드", list(dict.fromkeys(default_kw + NEWS_KEYWORDS)), default=default_kw, key=f"newspage_kw_{sel}",
+    "국내 뉴스 검색 키워드", news_keyword_options(STOCKS, default_kw), default=default_kw, key=f"newspage_kw_{sel}",
 )
-include_en = f2.toggle("🌍 해외 뉴스 포함", value=True, help=f"영문 검색어: '{meta['en']} stock' · 헤드라인은 AI가 번역")
+include_en = f2.toggle(
+    "🌍 해외 뉴스 포함", value=bool(meta["en"]), disabled=not meta["en"],
+    help=f"영문 검색어: '{meta['en']} stock' · 헤드라인은 AI가 번역" if meta["en"]
+    else "영문명이 없어 해외 뉴스를 검색할 수 없습니다. ⚙️ 종목 관리에서 영문명을 입력하세요.",
+)
 
 with st.spinner("뉴스를 모으는 중..."):
-    raw = fetch_stock_news(sel, tuple(kws), NEWS_COUNT, include_en)
+    raw = fetch_stock_news(meta["name"], meta["en"], tuple(kws), NEWS_COUNT, include_en)
 news = localize_titles(raw)
 
 left, right = st.columns([1.45, 1], gap="large")

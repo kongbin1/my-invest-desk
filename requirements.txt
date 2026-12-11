@@ -8,3 +8,4 @@ feedparser
 requests
 anthropic>=2.17
 tabulate
+tzdata  # Windows에서 시간대(한국·미국 동부) 계산용

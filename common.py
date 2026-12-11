@@ -11,34 +11,25 @@ import threading
 import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 import feedparser
-import numpy as np
 import requests
 import streamlit as st
 
 import ai_advisor
+import market
+import store
+from market import HTTP_HEADERS
 
-# 추적 종목 (티커 → 메타). en: 해외 뉴스 검색용 영문명
-STOCKS = {
-    "005930.KS": {"name": "삼성전자", "en": "Samsung Electronics", "market": "KR", "fdr": "005930", "naver": "005930",
-                  "news": ["삼성전자", "HBM"]},
-    "000660.KS": {"name": "SK하이닉스", "en": "SK Hynix", "market": "KR", "fdr": "000660", "naver": "000660",
-                  "news": ["SK하이닉스", "HBM"]},
-    "NVDA": {"name": "엔비디아", "en": "Nvidia", "market": "US", "fdr": "NVDA", "naver": None, "news": ["엔비디아", "오픈AI"]},
-    "PLTR": {"name": "팔란티어", "en": "Palantir", "market": "US", "fdr": "PLTR", "naver": None, "news": ["팔란티어"]},
-    "GEV": {"name": "GE버노바", "en": "GE Vernova", "market": "US", "fdr": "GEV", "naver": None,
-            "news": ["GE베르노바", "GE버노바"]},
-    "RKLB": {"name": "로켓랩", "en": "Rocket Lab", "market": "US", "fdr": "RKLB", "naver": None, "news": ["로켓랩"]},
-}
-NEWS_KEYWORDS = ["HBM", "오픈AI", "엔비디아", "팔란티어", "GE베르노바", "로켓랩"]
+_num = market.num  # 페이지에서 쓰는 숫자 변환 헬퍼
 
 UP, DOWN, FLAT = "#F04452", "#3B82F6", "#8B93A7"  # 한국식: 상승 빨강 / 하락 파랑
-HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
 KST = timedelta(hours=9)
+# 종목 색상 (도넛·차트). 종목이 더 많으면 순환
+PALETTE = ["#3B82F6", "#22C55E", "#F59E0B", "#A855F7", "#EF4444", "#14B8A6",
+           "#EC4899", "#84CC16", "#06B6D4", "#F97316", "#6366F1", "#EAB308"]
 
-CACHE_DIR = Path(__file__).resolve().parent / "cache"  # 번역 저장소·AI 사용량 기록 (git 제외)
+CACHE_DIR = store.CACHE_DIR  # 번역 저장소·AI 사용량 기록 (git 제외)
 TRANSLATIONS_FILE = CACHE_DIR / "translations.json"
 TRANSLATION_LIMIT = 5000   # 저장할 최대 번역 수 (넘으면 오래된 것부터 정리)
 TRANSLATE_CHUNK = 30       # 한 번에 번역 요청할 헤드라인 수
@@ -49,6 +40,9 @@ FX_FALLBACK = 1400.0
 PAGES = {
     "dashboard": {"path": "views/dashboard.py", "title": "대시보드", "icon": "📊", "url_path": "", "default": True},
     "news": {"path": "views/news.py", "title": "뉴스 센터", "icon": "📰", "url_path": "news", "default": False},
+    "track": {"path": "views/track.py", "title": "판정 성과", "icon": "📈", "url_path": "track", "default": False},
+    "alerts": {"path": "views/alerts.py", "title": "알림", "icon": "🔔", "url_path": "alerts", "default": False},
+    "stocks": {"path": "views/stocks.py", "title": "종목 관리", "icon": "⚙️", "url_path": "stocks", "default": False},
 }
 
 CSS = """
@@ -109,23 +103,38 @@ def page(key: str):
 
 def sidebar_nav() -> None:
     with st.sidebar:
-        st.page_link(page("dashboard"), label="대시보드", icon="📊")
-        st.page_link(page("news"), label="뉴스 센터", icon="📰")
+        for key, p in PAGES.items():
+            st.page_link(page(key), label=p["title"], icon=p["icon"])
         st.markdown("---")
+
+
+# ──────────────────────────────────────────────────────────────
+# 종목 & 시세 (화면용 캐시 래퍼)
+# ──────────────────────────────────────────────────────────────
+def get_stocks() -> dict[str, dict]:
+    """추적 종목 (종목 관리 페이지에서 편집, my_watchlist.json)."""
+    return store.load_stocks()
+
+
+def stock_color(stocks: dict, ticker: str) -> str:
+    return PALETTE[list(stocks).index(ticker) % len(PALETTE)] if ticker in stocks else FLAT
+
+
+def news_keyword_options(stocks: dict, current: list[str] | None = None) -> list[str]:
+    """뉴스 키워드 선택지: 현재 종목 키워드 → 다른 종목 키워드 순 (중복 제거)."""
+    pool = list(current or [])
+    for m in stocks.values():
+        pool += m["news"]
+    return list(dict.fromkeys(pool))
+
+
+fetch_history = st.cache_data(ttl=300, show_spinner=False)(market.fetch_history)
+fetch_valuation = st.cache_data(ttl=3600, show_spinner=False)(market.fetch_valuation)
 
 
 def h(s) -> str:
     """HTML 이스케이프 + $ 수식·~ 취소선 해석 방지."""
     return html.escape(str(s)).replace("$", "&#36;").replace("~", "&#126;")
-
-
-def _num(x) -> float | None:
-    """숫자로 변환 가능하면 float, 아니면 None."""
-    try:
-        v = float(x)
-        return None if np.isnan(v) or np.isinf(v) else v
-    except (TypeError, ValueError):
-        return None
 
 
 def resolve_api_key() -> str | None:
@@ -172,13 +181,12 @@ def _norm(title: str) -> str:
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def fetch_stock_news(ticker: str, keywords: tuple[str, ...], n: int = 30, include_en: bool = True) -> list[dict]:
-    """국내(키워드) + 해외(영문명) 뉴스를 합쳐 중복 제거 후 최신순 n개."""
-    meta = STOCKS[ticker]
-    query = " OR ".join(keywords) if keywords else meta["name"]
+def fetch_stock_news(name: str, en: str, keywords: tuple[str, ...], n: int = 30, include_en: bool = True) -> list[dict]:
+    """국내(키워드) + 해외(영문명) 뉴스를 합쳐 중복 제거 후 최신순 n개. 영문명이 없으면 국내 뉴스만."""
+    query = " OR ".join(keywords) if keywords else name
     items = fetch_news(query, 100, "ko")
-    if include_en:
-        items = items + fetch_news(f"{meta['en']} stock", 100, "en")
+    if include_en and en:
+        items = items + fetch_news(f"{en} stock", 100, "en")
     seen, out = set(), []
     for it in sorted(items, key=lambda x: x["published"] or datetime.min, reverse=True):
         k = _norm(it["title"])

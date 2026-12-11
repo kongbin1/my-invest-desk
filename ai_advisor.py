@@ -185,7 +185,10 @@ BRIEF_RULES = "\n".join(
        f"- actions: 최대 4개. action은 {' / '.join(ACTIONS)} 중 하나. 비중이 바뀌는 종목·현금을 우선. "
        "detail은 20자 이내(예: '목표 9~14%, 2회 분할').",
        "- watch: 최대 3개. '12/10 미 CPI'처럼 날짜+이벤트를 짧게.",
-       "- next_review: 다음에 다시 점검할 시점, 15자 이내(예: '12/10 CPI 발표 후')."]
+       "- next_review: 다음에 다시 점검할 시점, 15자 이내(예: '12/10 CPI 발표 후').",
+       "- targets: 리밸런싱 계산기에 쓰는 목표 비중. 모든 보유·관심 종목과 '현금'을 하나씩, "
+       "target은 종목명 그대로, weight는 총자산(현금 포함) 대비 % 숫자. 범위로 제안했다면 중간값. "
+       "합계는 100이 되게 하세요. 리포트에 목표 비중이 없으면 빈 배열."]
 )
 
 SYSTEM_PROMPT = """당신은 한국 개인투자자를 돕는 매크로 전략가이자 포트폴리오 매니저입니다.
@@ -198,7 +201,7 @@ SYSTEM_PROMPT = """당신은 한국 개인투자자를 돕는 매크로 전략�
 - 한국은행 기준금리와 최근 금통위 기조
 - 일본(BOJ 금리, 엔화), 중국(경기·부양책·미중 관계)
 - 세계 정세: 진행 중인 전쟁·분쟁과 휴전/종전 협상 진척, 관세·무역 이슈
-- 보유 종목과 관련 산업(반도체·HBM·AI 인프라·전력·우주항공)의 최근 핵심 뉴스
+- 보유 종목과 그 종목이 속한 산업의 최근 핵심 뉴스
 숫자는 검색으로 확인한 값만 쓰고 발표 시점을 함께 적으세요.
 확인하지 못한 내용은 추정이라고 명시하고, 수치를 지어내지 마세요.
 
@@ -225,7 +228,7 @@ SUMMARY|국면:<10자 내외>|위험도:<0~10 정수>|권장현금비중:<0~100 
 ## 대시보드 요약 카드 (응답의 맨 끝에 한 번만)
 본문을 다 쓴 뒤, 맨 끝에 아래 형식의 JSON 한 개를 <brief>와 </brief> 태그로 감싸 붙이세요.
 이 JSON은 화면의 요약 카드로 따로 그려지므로 본문에서 언급하지 마세요. 태그 뒤에는 아무것도 쓰지 마세요.
-<brief>{"verdict": "HOLD", "headline": "...", "reason": "...", "actions": [{"target": "현금", "action": "유지", "detail": "..."}], "watch": ["..."], "next_review": "..."}</brief>
+<brief>{"verdict": "HOLD", "headline": "...", "reason": "...", "actions": [{"target": "현금", "action": "유지", "detail": "..."}], "watch": ["..."], "next_review": "...", "targets": [{"target": "삼성전자", "weight": 12}, {"target": "현금", "weight": 20}]}</brief>
 
 """ + BRIEF_RULES
 
@@ -242,6 +245,7 @@ class AdvisorResult:
     cost_usd: float = 0.0
     created_at: str = ""
     error: str | None = None
+    snapshot: dict = field(default_factory=dict)  # 분석 당시 보유 현황 (리밸런싱 비교·판정 성과 추적용)
 
 
 # ──────────────────────────────────────────────────────────────
@@ -307,7 +311,20 @@ def clean_brief(b) -> dict:
                     for a in actions][:4],
         "watch": [str(w) for w in b.get("watch") or [] if w][:3],
         "next_review": str(b.get("next_review", "")),
+        "targets": _clean_targets(b.get("targets")),
     }
+
+
+def _clean_targets(items) -> list[dict]:
+    out = []
+    for t in items or []:
+        try:
+            w = float(t.get("weight"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if t.get("target") and 0 <= w <= 100:
+            out.append({"target": str(t["target"]), "weight": round(w, 1)})
+    return out
 
 
 def parse_brief(text: str) -> tuple[dict, str]:
@@ -464,8 +481,17 @@ BRIEF_SCHEMA = {
         },
         "watch": {"type": "array", "items": {"type": "string"}},
         "next_review": {"type": "string"},
+        "targets": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"target": {"type": "string"}, "weight": {"type": "number"}},
+                "required": ["target", "weight"],
+                "additionalProperties": False,
+            },
+        },
     },
-    "required": ["verdict", "headline", "reason", "actions", "watch", "next_review"],
+    "required": ["verdict", "headline", "reason", "actions", "watch", "next_review", "targets"],
     "additionalProperties": False,
 }
 
